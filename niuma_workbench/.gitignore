@@ -1,0 +1,10 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+build/
+dist/
+app/
+archive/
+logs/
+*.log

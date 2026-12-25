@@ -1,0 +1,15 @@
+# Python / IDE
+.venv/
+.idea/
+__pycache__/
+*.pyc
+
+# 本地工具配置
+.claude/
+
+# 内部文档与含内网信息的示例模板（不公开）
+niuma_workbench/docs/
+niuma_workbench/niuma/modules/contract/resources/default_config.json
+
+# 打包与安装产物
+niuma_workbench/installer_output/
