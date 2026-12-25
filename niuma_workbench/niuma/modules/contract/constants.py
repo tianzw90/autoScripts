@@ -62,7 +62,9 @@ LABELS = {
     "isBig": "是否重大合同",
     "isForeign": "是否涉外",
     "isIncludeEstimated": "是否含暂估",
+    "isResult": "是否结果合同",
     "isReward": "是否有奖励",
+    "isSignOrderContract": "是否签订订单合同",
     "isSupplement": "是否补录",
     "supplementReasonType": "补录原因大类",
     "leader": "负责人",
@@ -163,6 +165,8 @@ LABELS = {
     "consortium": "是否联合体",
     "depositBank": "开户银行",
     "signatory": "签字人",
+    "signatoryId": "签字人ID",
+    "signatoryType": "签字人类型",
 
     # 保函
     "guaranteeType": "保函类型",

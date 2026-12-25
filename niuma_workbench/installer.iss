@@ -1,5 +1,5 @@
 #define MyAppName "牛马工作台"
-#define MyAppVersion "0.9.0"
+#define MyAppVersion "0.9.1"
 #define MyAppExeName "NiuMaWorkbench.exe"
 
 [Setup]

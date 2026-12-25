@@ -27,5 +27,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo 安装器已生成：installer_output\牛马工作台_安装程序_v0.9.0.exe
+echo 安装器已生成：installer_output\牛马工作台_安装程序_v0.9.1.exe
 pause
