@@ -300,6 +300,46 @@ def parse_doctor_ai_conflict(raw: Any) -> Dict[str, Any]:
 
 
 # ----------------------------------------------------------------------
+# AI 自动修复输出
+# ----------------------------------------------------------------------
+def parse_doctor_ai_fix(raw: Any) -> Dict[str, Any]:
+    obj = _expect_object(raw, "")
+    summary = _get_str(obj, "summary", "")
+    fixes_raw = obj.get("fixes", [])
+    if fixes_raw is None:
+        fixes_raw = []
+    if not isinstance(fixes_raw, list):
+        _fail("fixes", "Expected array")
+    fixes: List[Dict[str, Any]] = []
+    for idx, item in enumerate(fixes_raw):
+        f_path = f"fixes[{idx}]"
+        entry = _expect_object(item, f_path)
+        rule_key = _get_str(entry, "ruleKey", f_path, required=True, non_empty=True).strip()
+        title = _get_str(entry, "title", f_path, required=True, non_empty=True)
+        preferred = _get_str(entry, "preferredPattern", f_path, required=True, non_empty=True)
+        if not rule_key:
+            _fail(f"{f_path}.ruleKey", "String must contain at least 1 character(s)")
+        if not title.strip():
+            _fail(f"{f_path}.title", "String must contain at least 1 character(s)")
+        if not preferred.strip():
+            _fail(f"{f_path}.preferredPattern", "String must contain at least 1 character(s)")
+        fix: Dict[str, Any] = {
+            "ruleKey": rule_key,
+            "title": title,
+            "antiPattern": _get_str(entry, "antiPattern", f_path, required=True),
+            "preferredPattern": preferred,
+            "reason": _get_str(entry, "reason", f_path),
+        }
+        if "scopeGlobs" in entry and entry["scopeGlobs"] is not None:
+            fix["scopeGlobs"] = _get_str_list(entry, "scopeGlobs", f_path)
+        for optional_key in ("verifyCmd", "hookPattern"):
+            if optional_key in entry and entry[optional_key] is not None:
+                fix[optional_key] = _get_str(entry, optional_key, f_path)
+        fixes.append(fix)
+    return {"summary": summary, "fixes": fixes}
+
+
+# ----------------------------------------------------------------------
 # 交接包 .cfspec.json
 # ----------------------------------------------------------------------
 def parse_transfer_packet(raw: Any) -> Dict[str, Any]:

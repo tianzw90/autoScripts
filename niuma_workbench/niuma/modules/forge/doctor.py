@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from niuma.modules.forge.compiler import compile_rules, estimate_tokens
 from niuma.modules.forge.globmatch import normalize_path
-from niuma.modules.forge.schemas import parse_doctor_ai_conflict
+from niuma.modules.forge.schemas import parse_doctor_ai_conflict, parse_doctor_ai_fix
 
 MAX_ESTIMATED_TOKENS = 2500
 
@@ -19,6 +19,16 @@ AI_CONFLICT_SYSTEM = """你是代码规范审查专家。请检查给定的原�
 仅输出严格合法的 JSON：
 { "conflicts": [ { "ruleKeys": ["规则键A", "规则键B"], "reason": "冲突原因说明", "suggestion": "消解建议" } ] }
 如果没有发现冲突，输出 { "conflicts": [] }。不要臆造冲突。"""
+
+AI_FIX_SYSTEM = """你是代码规范审查专家。请根据规则体检发现的问题，对相关规则卡片做最小幅度的文案修订，使所有问题得到消解。
+要求：
+1. 只修改与问题直接相关的规则，禁止改动无关规则，禁止修改 ruleKey、禁止新增或删除规则。
+2. 保持原规则的意图与约束强度，不要削弱或删除核心要求；通过补充例外边界、适用条件或优先级说明来消解语义冲突。
+3. 多条冲突同时存在时必须一起解决，保证修订后的全部规则可以同时满足。
+4. 每条修订必须输出完整字段：ruleKey、title、antiPattern、preferredPattern；可选 scopeGlobs、verifyCmd、hookPattern（不返回则保持原值）。
+仅输出严格合法的 JSON：
+{ "summary": "整体修复说明", "fixes": [ { "ruleKey": "规则键", "title": "规则标题", "antiPattern": "禁止项/反例", "preferredPattern": "推荐做法与参考路径", "scopeGlobs": ["**/*"], "verifyCmd": "", "hookPattern": "", "reason": "本规则修改原因" } ] }
+如果没有可修复的问题，输出 { "summary": "无需修复", "fixes": [] }。"""
 
 _AT_PATH_RE = re.compile(r"@([A-Za-z0-9_][A-Za-z0-9_\-./]*[A-Za-z0-9_])")
 _HAS_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
@@ -255,6 +265,107 @@ def run_ai_conflict_check(rules: List[Dict[str, Any]], gateway: Any) -> List[Dic
                 }
             )
     return out
+
+
+def _rule_fix_payload(rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "ruleKey": r.get("ruleKey"),
+            "title": r.get("title"),
+            "category": r.get("category"),
+            "scopeGlobs": r.get("scopeGlobs"),
+            "severity": r.get("severity"),
+            "enforcement": r.get("enforcement"),
+            "antiPattern": r.get("antiPattern"),
+            "preferredPattern": r.get("preferredPattern"),
+            "verifyCmd": r.get("verifyCmd"),
+            "hookPattern": r.get("hookPattern"),
+        }
+        for r in rules
+    ]
+
+
+def run_ai_rule_fix(
+    rules: List[Dict[str, Any]],
+    issues: List[Dict[str, Any]],
+    gateway: Any,
+) -> Dict[str, Any]:
+    """调用强模型为体检问题生成规则修订方案（仅返回变更预览，不落库）。"""
+    enabled = [r for r in rules if r.get("enabled")]
+    actionable = [
+        i
+        for i in issues
+        if i.get("level") in ("error", "warn") and i.get("type") in ("conflict", "duplicate_rule")
+    ]
+    if not enabled or not actionable:
+        return {"summary": "未发现可自动修复的问题", "fixes": []}
+    user_payload = {
+        "rules": _rule_fix_payload(enabled),
+        "issues": [
+            {
+                "level": i.get("level"),
+                "type": i.get("type"),
+                "ruleKey": i.get("ruleKey", ""),
+                "message": i.get("message", ""),
+                "suggestion": i.get("suggestion", ""),
+            }
+            for i in actionable
+        ],
+    }
+    result = gateway.chat_json(
+        role="strong",
+        system=AI_FIX_SYSTEM,
+        user=json.dumps(user_payload, ensure_ascii=False, indent=2),
+        parser=parse_doctor_ai_fix,
+        temperature=0,
+    )
+    known = {r.get("ruleKey"): r for r in enabled}
+    fixes: List[Dict[str, Any]] = []
+    for proposed in result["fixes"]:
+        key = proposed["ruleKey"]
+        current = known.get(key)
+        if current is None:
+            continue
+        changes: Dict[str, Any] = {}
+        for field in ("title", "antiPattern", "preferredPattern", "scopeGlobs", "verifyCmd", "hookPattern"):
+            if field not in proposed:
+                continue
+            value = proposed[field]
+            if field == "scopeGlobs" and not value:
+                continue
+            if value != current.get(field):
+                changes[field] = value
+        if not changes:
+            continue
+        fixes.append(
+            {
+                "ruleId": int(current["id"]),
+                "projectId": int(current["projectId"]),
+                "ruleKey": key,
+                "title": current.get("title", ""),
+                "before": {field: current.get(field) for field in changes},
+                "changes": changes,
+                "reason": proposed.get("reason", ""),
+            }
+        )
+    return {"summary": result.get("summary", ""), "fixes": fixes}
+
+
+def apply_rule_fixes(store: Any, fixes: List[Dict[str, Any]]) -> int:
+    """把审核通过的修复方案写回规则库，返回实际更新的规则数量。"""
+    applied = 0
+    for fix in fixes:
+        changes = fix.get("changes") or {}
+        if not changes:
+            continue
+        payload: Dict[str, Any] = {
+            "id": int(fix["ruleId"]),
+            "projectId": int(fix["projectId"]),
+        }
+        payload.update(changes)
+        store.upsert_rule(payload)
+        applied += 1
+    return applied
 
 
 def _iso_now() -> str:

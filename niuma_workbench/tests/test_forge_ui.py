@@ -19,7 +19,7 @@ from niuma.modules.forge.engine import BizEngine  # noqa: E402
 from niuma.modules.forge.module import BIZ_PAGES, DEV_PAGES, ForgeModule  # noqa: E402
 from niuma.modules.forge.store import ForgeStore  # noqa: E402
 from niuma.modules.forge.views.biz_workshop import BizWorkshopPage  # noqa: E402
-from niuma.modules.forge.views.doctor_dialog import DoctorDialog  # noqa: E402
+from niuma.modules.forge.views.doctor_dialog import DoctorDialog, RuleFixDialog  # noqa: E402
 from niuma.modules.forge.views.glossary_dialog import (  # noqa: E402
     GlossaryEditDialog,
     GlossaryExportDialog,
@@ -556,6 +556,131 @@ class TestForgeModuleUi(unittest.TestCase):
         edit_after_lesson = RuleEditDialog(studio, project["id"], None, lesson.draft, "demo-repo")
         self.assertEqual(edit_after_lesson.payload()["source"], "lesson")
         self.assertEqual(edit_after_lesson.payload()["enforcement"], "hook")
+
+    def test_doctor_ai_auto_fix(self) -> None:
+        m = self.module
+        repo = self._make_repo()
+        project = m.store.save_project({"name": "demo", "rootPath": str(repo)})
+        r1 = m.store.upsert_rule(
+            {
+                "projectId": project["id"],
+                "ruleKey": "no-refactor",
+                "title": "最小改动",
+                "antiPattern": "改无关文件",
+                "preferredPattern": "只改直接相关文件",
+            }
+        )
+        r2 = m.store.upsert_rule(
+            {
+                "projectId": project["id"],
+                "ruleKey": "log-persist",
+                "title": "变更记录",
+                "preferredPattern": "每次改动写变更记录",
+            }
+        )
+        m.refresh_projects()
+        m.set_current_project(project["id"])
+        m.show_page("rule_studio")
+        studio = m.page("rule_studio")
+
+        doc = DoctorDialog(studio, m, project["id"])
+        self.assertTrue(self._wait(lambda: doc.report is not None))
+        self.assertFalse(doc.btn_fix.isEnabled())
+
+        # 开启 AI 诊断后出现冲突问题，自动修复按钮可用
+        self.gateway.json_responses = [
+            {
+                "conflicts": [
+                    {
+                        "ruleKeys": ["no-refactor", "log-persist"],
+                        "reason": "变更记录不属于本次需求直接相关的文件",
+                        "suggestion": "在最小改动规则中补充豁免",
+                    }
+                ]
+            }
+        ]
+        doc.chk_ai.setChecked(True)
+        self.assertTrue(
+            self._wait(
+                lambda: any(
+                    i.get("type") == "conflict" and i.get("level") == "warn"
+                    for i in (doc.report or {}).get("issues", [])
+                )
+            )
+        )
+        self.assertTrue(doc.btn_fix.isEnabled())
+
+        # 修复方案预览对话框：展示差异、可勾选，未勾选时不可应用
+        plan = {
+            "summary": "补充变更记录豁免",
+            "fixes": [
+                {
+                    "ruleId": r1["id"],
+                    "projectId": project["id"],
+                    "ruleKey": "no-refactor",
+                    "title": "最小改动",
+                    "before": {
+                        "antiPattern": "改无关文件",
+                        "preferredPattern": "只改直接相关文件",
+                    },
+                    "changes": {
+                        "antiPattern": "改无关文件（流程要求的变更记录除外）",
+                        "preferredPattern": "只改直接相关文件；流程要求的变更记录除外",
+                    },
+                    "reason": "消解与变更记录规则的冲突",
+                }
+            ],
+        }
+        preview = RuleFixDialog(doc, plan)
+        self.assertIn("补充变更记录豁免", preview.lbl_summary.text())
+        self.assertEqual(len(preview.checked_fixes()), 1)
+        self.assertIn("应用修复（1 条）", preview.btn_apply.text())
+        preview._checks[0][0].setChecked(False)
+        self.assertFalse(preview.btn_apply.isEnabled())
+        with mock.patch("niuma.modules.forge.views.doctor_dialog.QMessageBox.warning") as warn:
+            preview._on_apply()
+            warn.assert_called_once()
+        preview._checks[0][0].setChecked(True)
+        self.assertTrue(preview.btn_apply.isEnabled())
+        preview.close()
+
+        # 点击自动修复：生成方案 → 确认应用 → 自动重新体检
+        self.gateway.json_responses = [
+            {
+                "summary": "补充变更记录豁免",
+                "fixes": [
+                    {
+                        "ruleKey": "no-refactor",
+                        "title": "最小改动",
+                        "antiPattern": "改无关文件（流程要求的变更记录除外）",
+                        "preferredPattern": "只改直接相关文件；流程要求的变更记录除外",
+                        "reason": "消解与变更记录规则的冲突",
+                    }
+                ],
+            },
+            {"conflicts": []},
+        ]
+        with mock.patch.object(RuleFixDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+            doc._auto_fix()
+            self.assertTrue(
+                self._wait(
+                    lambda: m.store.get_rule(r1["id"])["antiPattern"]
+                    == "改无关文件（流程要求的变更记录除外）"
+                )
+            )
+        self.assertTrue(any("已自动修复 1 条规则" in msg for _lvl, msg in self.logs))
+        self.assertEqual(m.store.get_rule(r2["id"])["preferredPattern"], "每次改动写变更记录")
+        self.assertTrue(
+            self._wait(
+                lambda: doc.report is not None
+                and not any(
+                    i.get("type") == "conflict" and i.get("level") == "warn"
+                    for i in doc.report.get("issues", [])
+                )
+            )
+        )
+        self.assertFalse(doc.btn_fix.isEnabled())
+        doc.close()
 
     def test_rule_transfer_copy_and_move(self) -> None:
         m = self.module

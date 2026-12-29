@@ -17,7 +17,12 @@ from niuma.modules.forge.compiler import (
     count_lines,
     write_compiled_files,
 )
-from niuma.modules.forge.doctor import run_static_doctor, score_from_issues
+from niuma.modules.forge.doctor import (
+    apply_rule_fixes,
+    run_ai_rule_fix,
+    run_static_doctor,
+    score_from_issues,
+)
 from niuma.modules.forge.engine import BizEngine, recall_glossary
 from niuma.modules.forge.llm import extract_json_text
 from niuma.modules.forge.scanner import scan_repository
@@ -26,6 +31,7 @@ from niuma.modules.forge.schemas import (
     parse_clarify_result,
     parse_delta_spec,
     parse_doctor_ai_conflict,
+    parse_doctor_ai_fix,
     parse_glossary_import,
     parse_lesson_output,
     parse_spec_compiler_output,
@@ -815,6 +821,92 @@ class TestDoctor(unittest.TestCase):
             0,
         )
 
+    def test_ai_rule_fix_plan_and_apply(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = ForgeStore(Path(tmp.name) / "forge.db")
+        self.addCleanup(store.close)
+        project = store.save_project({"name": "Demo", "rootPath": "D:/demo"})
+        r1 = store.upsert_rule(
+            {
+                "projectId": project["id"],
+                "ruleKey": "no-refactor",
+                "title": "最小改动",
+                "antiPattern": "改无关文件",
+                "preferredPattern": "只改直接相关文件",
+            }
+        )
+        r2 = store.upsert_rule(
+            {
+                "projectId": project["id"],
+                "ruleKey": "log-persist",
+                "title": "变更记录",
+                "preferredPattern": "每次改动写变更记录",
+            }
+        )
+        rules = store.list_rules(project["id"])
+        issues = [
+            {
+                "level": "warn",
+                "type": "conflict",
+                "ruleKey": "no-refactor vs log-persist",
+                "message": "规则冲突",
+                "suggestion": "补充豁免",
+            },
+            {"level": "info", "type": "conflict", "message": "提示信息", "suggestion": "无需处理"},
+        ]
+        gateway = FakeGateway()
+        gateway.json_responses = [
+            {
+                "summary": "补充变更记录豁免",
+                "fixes": [
+                    {
+                        "ruleKey": "no-refactor",
+                        "title": "最小改动",
+                        "antiPattern": "改无关文件（流程要求的变更记录除外）",
+                        "preferredPattern": "只改直接相关文件；变更记录除外",
+                        "reason": "与变更记录规则冲突",
+                    },
+                    {
+                        "ruleKey": "unknown-rule",
+                        "title": "未知规则",
+                        "antiPattern": "",
+                        "preferredPattern": "不应写入",
+                    },
+                ],
+            }
+        ]
+        plan = run_ai_rule_fix(rules, issues, gateway)
+        self.assertEqual(plan["summary"], "补充变更记录豁免")
+        self.assertEqual(len(plan["fixes"]), 1)
+        fix = plan["fixes"][0]
+        self.assertEqual(fix["ruleId"], r1["id"])
+        self.assertEqual(fix["ruleKey"], "no-refactor")
+        self.assertEqual(
+            set(fix["changes"]), {"antiPattern", "preferredPattern"}
+        )
+        self.assertEqual(fix["before"]["antiPattern"], "改无关文件")
+        self.assertEqual(fix["reason"], "与变更记录规则冲突")
+        self.assertEqual(gateway.calls[0][1], "strong")
+        self.assertIn("no-refactor", gateway.calls[0][3])
+
+        applied = apply_rule_fixes(store, plan["fixes"])
+        self.assertEqual(applied, 1)
+        updated = store.get_rule(r1["id"])
+        self.assertEqual(updated["antiPattern"], "改无关文件（流程要求的变更记录除外）")
+        self.assertEqual(updated["preferredPattern"], "只改直接相关文件；变更记录除外")
+        self.assertEqual(store.get_rule(r2["id"])["preferredPattern"], "每次改动写变更记录")
+
+        # 无可修复问题时不调用模型
+        quiet_gateway = FakeGateway()
+        none_plan = run_ai_rule_fix(
+            rules,
+            [{"level": "info", "type": "conflict", "message": "无冲突", "suggestion": "无需处理"}],
+            quiet_gateway,
+        )
+        self.assertEqual(none_plan["fixes"], [])
+        self.assertEqual(quiet_gateway.calls, [])
+
 
 # ----------------------------------------------------------------------
 # 交接包与口令
@@ -946,6 +1038,29 @@ class TestSchemas(unittest.TestCase):
         self.assertEqual(conflict["conflicts"][0]["ruleKeys"], ("a", "b"))
         with self.assertRaises(SchemaError):
             parse_doctor_ai_conflict({"conflicts": [{"ruleKeys": ["a"]}]})
+
+        fix = parse_doctor_ai_fix(
+            {
+                "summary": "说明",
+                "fixes": [
+                    {
+                        "ruleKey": "k",
+                        "title": "标题",
+                        "antiPattern": "",
+                        "preferredPattern": "推荐做法",
+                        "reason": "原因",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(fix["summary"], "说明")
+        self.assertNotIn("scopeGlobs", fix["fixes"][0])
+        with self.assertRaises(SchemaError):
+            parse_doctor_ai_fix({"fixes": [{"ruleKey": "k", "title": "t", "preferredPattern": "p"}]})
+        with self.assertRaises(SchemaError):
+            parse_doctor_ai_fix(
+                {"fixes": [{"ruleKey": "k", "title": "t", "antiPattern": "", "preferredPattern": " "}]}
+            )
 
         items = parse_glossary_import([{"bizTerm": "部门"}, {"bizTerm": "工单", "aliases": ["单据"]}])
         self.assertEqual(items[0]["aliases"], [])
