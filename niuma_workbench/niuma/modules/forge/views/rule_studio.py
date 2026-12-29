@@ -51,7 +51,7 @@ from niuma.modules.forge.views.common import (
     wrap_label,
 )
 from niuma.modules.forge.views.doctor_dialog import DoctorDialog
-from niuma.modules.forge.views.rule_dialogs import LessonDialog, RuleEditDialog
+from niuma.modules.forge.views.rule_dialogs import LessonDialog, RuleEditDialog, RuleTransferDialog
 from niuma.ui.theme import (
     BORDER,
     FIELD,
@@ -341,11 +341,14 @@ class RuleStudioPage(QWidget):
         chk_enabled = QCheckBox("启用")
         chk_enabled.setChecked(enabled)
         chk_enabled.toggled.connect(lambda checked, r=rule: self._toggle_enabled(r, checked))
+        btn_transfer = QPushButton("复制/迁移")
+        btn_transfer.clicked.connect(lambda _=False, r=rule: self._open_transfer_rule(r))
         btn_edit = QPushButton("编辑")
         btn_edit.clicked.connect(lambda _=False, r=rule: self._open_edit_rule(r))
         btn_delete = danger_button("删除")
         btn_delete.clicked.connect(lambda _=False, r=rule: self._remove_rule(r))
         top.addWidget(chk_enabled, 0, Qt.AlignmentFlag.AlignTop)
+        top.addWidget(btn_transfer, 0, Qt.AlignmentFlag.AlignTop)
         top.addWidget(btn_edit, 0, Qt.AlignmentFlag.AlignTop)
         top.addWidget(btn_delete, 0, Qt.AlignmentFlag.AlignTop)
         layout.addLayout(top)
@@ -543,6 +546,41 @@ class RuleStudioPage(QWidget):
         dialog = RuleEditDialog(self, project["id"], rule=rule, draft=None, project_name=project["name"])
         if dialog.exec() == RuleEditDialog.DialogCode.Accepted:
             self._save_rule_payload(dialog.payload())
+
+    def _open_transfer_rule(self, rule: Dict[str, Any]) -> None:
+        try:
+            projects = self.module.store.list_projects()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "加载失败", error_text(exc))
+            return
+        source_id = int(rule["projectId"])
+        if not any(int(p["id"]) != source_id for p in projects):
+            QMessageBox.information(
+                self, "提示", "暂无其他已绑定项目，请先在「本地仓库总览」中绑定目标项目"
+            )
+            return
+        dialog = RuleTransferDialog(self, self.module.store, rule, projects)
+        if dialog.exec() != RuleTransferDialog.DialogCode.Accepted:
+            return
+        target_id = dialog.target_project_id
+        if target_id is None:
+            return
+        mode = dialog.mode
+        try:
+            self.module.store.transfer_rule(
+                rule["id"], target_id, mode=mode, overwrite=dialog.overwrite
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "操作失败", error_text(exc))
+            return
+        target = next((p for p in projects if int(p["id"]) == target_id), None)
+        target_name = target["name"] if target else str(target_id)
+        action = "迁移" if mode == "move" else "复制"
+        self.module.notify(
+            "SUCCESS", f"已{action}规则「{rule.get('title', '')}」到项目「{target_name}」"
+        )
+        self._load_rules()
+        self._refresh_preview()
 
     def _open_lesson(self) -> None:
         project = self.module.current_project()

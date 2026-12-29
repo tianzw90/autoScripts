@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -29,8 +30,9 @@ from niuma.modules.forge.views.common import (
     primary_button,
     run_worker,
     section_title,
+    wrap_label,
 )
-from niuma.ui.theme import mark_kind
+from niuma.ui.theme import GOLD, mark_kind
 
 
 def split_globs(text: str) -> List[str]:
@@ -215,6 +217,126 @@ class RuleEditDialog(QDialog):
     @property
     def rule_id(self) -> Optional[int]:
         return self._rule_id
+
+
+class RuleTransferDialog(QDialog):
+    """把规则卡片复制或迁移到其他已绑定项目。"""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        store: Any,
+        rule: Dict[str, Any],
+        projects: List[Dict[str, Any]],
+    ) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.rule = rule
+        self._source_id = int(rule["projectId"])
+        source = next((p for p in projects if int(p["id"]) == self._source_id), None)
+        source_name = source["name"] if source else f"#{self._source_id}"
+        self._targets = [p for p in projects if int(p["id"]) != self._source_id]
+        self.setWindowTitle("复制 / 迁移规则")
+        self.resize(580, 380)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 16, 18, 16)
+        outer.setSpacing(10)
+
+        outer.addWidget(wrap_label(rule.get("title", ""), bold=True))
+        outer.addWidget(
+            muted_label(
+                f"规则键：{rule.get('ruleKey', '')} · 来源项目：{source_name}"
+            )
+        )
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        form.setSpacing(8)
+        self.cb_target = QComboBox()
+        for project in self._targets:
+            self.cb_target.addItem(f"{project['name']}（{project['projectCode']}）", project["id"])
+        form.addRow("目标项目", self.cb_target)
+        outer.addLayout(form)
+
+        outer.addWidget(section_title("操作方式"))
+        self.rb_copy = QRadioButton("复制：保留当前项目中的规则，在目标项目新增一份")
+        self.rb_move = QRadioButton("迁移：从当前项目移除该规则，仅保留在目标项目")
+        self.rb_copy.setChecked(True)
+        outer.addWidget(self.rb_copy)
+        outer.addWidget(self.rb_move)
+
+        self.chk_overwrite = QCheckBox("目标项目已存在相同规则键时覆盖目标规则")
+        outer.addWidget(self.chk_overwrite)
+
+        self.lbl_conflict = wrap_label("", color=GOLD)
+        self.lbl_conflict.setVisible(False)
+        outer.addWidget(self.lbl_conflict)
+        outer.addStretch(1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_save = primary_button("复制规则")
+        self.btn_save.clicked.connect(self._on_save)
+        buttons.addWidget(btn_cancel)
+        buttons.addWidget(self.btn_save)
+        outer.addLayout(buttons)
+
+        self.cb_target.currentIndexChanged.connect(lambda _i: self._sync_state())
+        self.rb_copy.toggled.connect(lambda _c: self._sync_state())
+        self.chk_overwrite.toggled.connect(lambda _c: self._sync_state())
+        self._sync_state()
+
+    # ------------------------------------------------------------------
+    @property
+    def target_project_id(self) -> Optional[int]:
+        value = self.cb_target.currentData()
+        return int(value) if value is not None else None
+
+    @property
+    def mode(self) -> str:
+        return "move" if self.rb_move.isChecked() else "copy"
+
+    @property
+    def overwrite(self) -> bool:
+        return self.chk_overwrite.isEnabled() and self.chk_overwrite.isChecked()
+
+    def _sync_state(self) -> None:
+        target_id = self.target_project_id
+        conflict = False
+        target_label = ""
+        if target_id is not None:
+            idx = self.cb_target.currentIndex()
+            target_label = self.cb_target.itemText(idx) if idx >= 0 else ""
+            try:
+                conflict = any(
+                    r.get("ruleKey") == self.rule.get("ruleKey")
+                    for r in self.store.list_rules(target_id)
+                )
+            except Exception:  # noqa: BLE001
+                conflict = False
+        self.chk_overwrite.setEnabled(conflict)
+        if not conflict:
+            self.chk_overwrite.setChecked(False)
+        self.lbl_conflict.setVisible(conflict)
+        if conflict:
+            key = self.rule.get("ruleKey", "")
+            if self.chk_overwrite.isChecked():
+                self.lbl_conflict.setText(f"⚠ 目标项目「{target_label}」已存在规则键 {key}，将覆盖目标规则的内容。")
+            else:
+                self.lbl_conflict.setText(
+                    f"⚠ 目标项目「{target_label}」已存在规则键 {key}，请勾选「覆盖目标规则」或取消。"
+                )
+        self.btn_save.setText("迁移规则" if self.mode == "move" else "复制规则")
+        self.btn_save.setEnabled(target_id is not None and (not conflict or self.chk_overwrite.isChecked()))
+
+    def _on_save(self) -> None:
+        if self.target_project_id is None:
+            QMessageBox.warning(self, "提示", "请选择目标项目")
+            return
+        self.accept()
 
 
 class LessonDialog(QDialog):

@@ -586,6 +586,95 @@ class ForgeStore:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def transfer_rule(
+        self,
+        rule_id: int,
+        target_project_id: int,
+        mode: str = "copy",
+        overwrite: bool = False,
+    ) -> Dict[str, Any]:
+        """把规则卡片复制或迁移到另一个项目。
+
+        mode: ``copy`` 保留源项目规则；``move`` 从源项目移除该规则。
+        目标项目已存在相同 ruleKey 时，``overwrite=True`` 覆盖目标规则，否则抛出 ValueError。
+        """
+        if mode not in ("copy", "move"):
+            raise ValueError(f"不支持的迁移方式：{mode}")
+        with self._lock:
+            rule = self.get_rule(int(rule_id))
+            if rule is None:
+                raise ValueError("规则不存在")
+            target_id = int(target_project_id)
+            if self.get_project(target_id) is None:
+                raise ValueError("目标项目不存在")
+            if target_id == int(rule["projectId"]):
+                raise ValueError("目标项目不能与当前项目相同")
+            existing_row = self._conn.execute(
+                "SELECT id FROM ctx_rule_card WHERE project_id = ? AND rule_key = ?",
+                (target_id, rule["ruleKey"]),
+            ).fetchone()
+            if existing_row is not None and not overwrite:
+                raise ValueError(f"目标项目已存在相同规则键：{rule['ruleKey']}")
+            try:
+                if existing_row is not None:
+                    # 目标项目已有同键规则：覆盖内容并保留目标规则 ID
+                    self._conn.execute(
+                        """UPDATE ctx_rule_card SET
+                            title = ?, category = ?, scope_globs_json = ?, severity = ?,
+                            enforcement = ?, anti_pattern = ?, preferred_pattern = ?, verify_cmd = ?,
+                            hook_pattern = ?, source = ?, enabled = ?, sort_order = ?,
+                            updated_at = datetime('now', 'localtime')
+                           WHERE id = ?""",
+                        (
+                            rule["title"],
+                            rule["category"],
+                            json.dumps(rule["scopeGlobs"], ensure_ascii=False),
+                            rule["severity"],
+                            rule["enforcement"],
+                            rule["antiPattern"],
+                            rule["preferredPattern"],
+                            rule["verifyCmd"],
+                            rule["hookPattern"],
+                            rule["source"],
+                            1 if rule["enabled"] else 0,
+                            int(rule["sortOrder"]),
+                            int(existing_row["id"]),
+                        ),
+                    )
+                    result_id = int(existing_row["id"])
+                else:
+                    cur = self._conn.execute(
+                        """INSERT INTO ctx_rule_card
+                            (project_id, rule_key, title, category, scope_globs_json, severity,
+                             enforcement, anti_pattern, preferred_pattern, verify_cmd, hook_pattern,
+                             source, enabled, sort_order)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            target_id,
+                            rule["ruleKey"],
+                            rule["title"],
+                            rule["category"],
+                            json.dumps(rule["scopeGlobs"], ensure_ascii=False),
+                            rule["severity"],
+                            rule["enforcement"],
+                            rule["antiPattern"],
+                            rule["preferredPattern"],
+                            rule["verifyCmd"],
+                            rule["hookPattern"],
+                            rule["source"],
+                            1 if rule["enabled"] else 0,
+                            int(rule["sortOrder"]),
+                        ),
+                    )
+                    result_id = int(cur.lastrowid)
+                if mode == "move":
+                    self._conn.execute("DELETE FROM ctx_rule_card WHERE id = ?", (rule["id"],))
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            return self.get_rule(result_id)  # type: ignore[return-value]
+
     # ------------------------------------------------------------------
     # 业务词典
     # ------------------------------------------------------------------

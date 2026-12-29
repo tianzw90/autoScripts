@@ -231,6 +231,88 @@ class TestForgeStore(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.upsert_rule({"projectId": project["id"], "ruleKey": "x", "title": "t", "preferredPattern": "  "})
 
+    def test_rule_transfer_copy_move_conflict_and_overwrite(self) -> None:
+        source = self.store.save_project({"name": "Source", "rootPath": "D:/source"})
+        target = self.store.save_project({"name": "Target", "rootPath": "D:/target"})
+        rule = self.store.upsert_rule(
+            {
+                "projectId": source["id"],
+                "ruleKey": "session-boundary",
+                "title": "限定改动范围",
+                "category": "workflow",
+                "scopeGlobs": ["src/**", "app/**"],
+                "severity": "should",
+                "enforcement": "hybrid",
+                "antiPattern": "越界修改",
+                "preferredPattern": "只改本会话范围",
+                "verifyCmd": "pytest",
+                "hookPattern": "scope-guard",
+                "source": "lesson",
+                "enabled": False,
+                "sortOrder": 7,
+            }
+        )
+
+        # 复制：目标新增一份，源项目保留
+        copied = self.store.transfer_rule(rule["id"], target["id"], mode="copy")
+        self.assertNotEqual(copied["id"], rule["id"])
+        self.assertEqual(copied["projectId"], target["id"])
+        self.assertEqual(copied["ruleKey"], "session-boundary")
+        self.assertEqual(copied["title"], "限定改动范围")
+        self.assertEqual(copied["scopeGlobs"], ["src/**", "app/**"])
+        self.assertEqual(copied["enforcement"], "hybrid")
+        self.assertEqual(copied["hookPattern"], "scope-guard")
+        self.assertEqual(copied["source"], "lesson")
+        self.assertFalse(copied["enabled"])
+        self.assertEqual(copied["sortOrder"], 7)
+        self.assertEqual(len(self.store.list_rules(source["id"])), 1)
+
+        # 目标同键冲突：默认拒绝且不改动任何数据
+        self.store.upsert_rule(
+            {"id": rule["id"], "projectId": source["id"], "title": "限定改动范围 V2", "enabled": True}
+        )
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(rule["id"], target["id"], mode="copy")
+        self.assertEqual(self.store.get_rule(copied["id"])["title"], "限定改动范围")
+        self.assertEqual(len(self.store.list_rules(source["id"])), 1)
+
+        # overwrite=True 覆盖目标规则内容（保留目标规则 ID），源规则仍存在
+        overwritten = self.store.transfer_rule(rule["id"], target["id"], mode="copy", overwrite=True)
+        self.assertEqual(overwritten["id"], copied["id"])
+        self.assertEqual(overwritten["title"], "限定改动范围 V2")
+        self.assertTrue(overwritten["enabled"])
+        self.assertEqual(len(self.store.list_rules(source["id"])), 1)
+        self.assertEqual(len(self.store.list_rules(target["id"])), 1)
+
+        # 迁移：从源项目移除，仅保留在目标项目
+        moved = self.store.transfer_rule(rule["id"], target["id"], mode="move", overwrite=True)
+        self.assertEqual(moved["id"], copied["id"])
+        self.assertEqual(self.store.list_rules(source["id"]), [])
+        self.assertEqual([r["id"] for r in self.store.list_rules(target["id"])], [copied["id"]])
+
+        # 迁移另一条同键规则到已有同键规则的目标：不覆盖时拒绝，源规则保留
+        other = self.store.upsert_rule(
+            {"projectId": source["id"], "ruleKey": "session-boundary", "title": "另一份", "preferredPattern": "p"}
+        )
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(other["id"], target["id"], mode="move")
+        self.assertIsNotNone(self.store.get_rule(other["id"]))
+        self.assertEqual(self.store.get_rule(copied["id"])["title"], "限定改动范围 V2")
+        moved2 = self.store.transfer_rule(other["id"], target["id"], mode="move", overwrite=True)
+        self.assertEqual(moved2["id"], copied["id"])
+        self.assertEqual(moved2["title"], "另一份")
+        self.assertIsNone(self.store.get_rule(other["id"]))
+
+        # 非法参数
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(rule["id"], target["id"], mode="invalid")
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(99999, target["id"])
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(copied["id"], target["id"])
+        with self.assertRaises(ValueError):
+            self.store.transfer_rule(copied["id"], 99999)
+
     def test_glossary_scope_dedupe_and_recall(self) -> None:
         project = self.store.save_project({"name": "Demo", "rootPath": "D:/demo"})
         g = self.store.upsert_glossary(

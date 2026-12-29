@@ -26,7 +26,7 @@ from niuma.modules.forge.views.glossary_dialog import (  # noqa: E402
     GlossaryImportDialog,
 )
 from niuma.modules.forge.views.project_hub import ProjectHubPage  # noqa: E402
-from niuma.modules.forge.views.rule_dialogs import LessonDialog, RuleEditDialog  # noqa: E402
+from niuma.modules.forge.views.rule_dialogs import LessonDialog, RuleEditDialog, RuleTransferDialog  # noqa: E402
 from niuma.modules.forge.views.rule_studio import RuleStudioPage  # noqa: E402
 from niuma.modules.forge.views.scan_dialog import ProjectScanDialog  # noqa: E402
 from niuma.modules.forge.views.settings import SettingsPage  # noqa: E402
@@ -556,6 +556,75 @@ class TestForgeModuleUi(unittest.TestCase):
         edit_after_lesson = RuleEditDialog(studio, project["id"], None, lesson.draft, "demo-repo")
         self.assertEqual(edit_after_lesson.payload()["source"], "lesson")
         self.assertEqual(edit_after_lesson.payload()["enforcement"], "hook")
+
+    def test_rule_transfer_copy_and_move(self) -> None:
+        m = self.module
+        repo_a = self.base / "repo-a"
+        repo_b = self.base / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        source = m.store.save_project({"name": "仓库A", "rootPath": str(repo_a)})
+        target = m.store.save_project({"name": "仓库B", "rootPath": str(repo_b)})
+        rule = m.store.upsert_rule(
+            {
+                "projectId": source["id"],
+                "ruleKey": "scope-guard",
+                "title": "限定改动范围",
+                "preferredPattern": "只改本会话范围",
+            }
+        )
+        m.refresh_projects()
+        m.set_current_project(source["id"])
+        m.show_page("rule_studio")
+        studio = m.page("rule_studio")
+        self.assertEqual([r["ruleKey"] for r in studio._rules], ["scope-guard"])
+
+        # 对话框默认复制到另一个项目，可切换为迁移
+        dlg = RuleTransferDialog(studio, m.store, rule, m.store.list_projects())
+        self.assertEqual(dlg.cb_target.count(), 1)
+        self.assertEqual(dlg.cb_target.currentData(), target["id"])
+        self.assertTrue(dlg.rb_copy.isChecked())
+        self.assertEqual(dlg.mode, "copy")
+        self.assertEqual(dlg.btn_save.text(), "复制规则")
+        self.assertTrue(dlg.btn_save.isEnabled())
+        self.assertFalse(dlg.chk_overwrite.isEnabled())
+        dlg.rb_move.setChecked(True)
+        self.assertEqual(dlg.mode, "move")
+        self.assertEqual(dlg.btn_save.text(), "迁移规则")
+        dlg.close()
+
+        # 页面执行复制：源项目保留，目标项目新增
+        with mock.patch.object(RuleTransferDialog, "exec", return_value=QDialog.DialogCode.Accepted):
+            studio._open_transfer_rule(rule)
+        self.assertEqual([r["ruleKey"] for r in m.store.list_rules(source["id"])], ["scope-guard"])
+        self.assertEqual([r["ruleKey"] for r in m.store.list_rules(target["id"])], ["scope-guard"])
+        self.assertTrue(any("已复制规则" in msg and "仓库B" in msg for _lvl, msg in self.logs))
+
+        # 目标已存在同键规则：提示冲突，未勾选覆盖时不允许提交
+        dlg2 = RuleTransferDialog(studio, m.store, rule, m.store.list_projects())
+        self.assertFalse(dlg2.lbl_conflict.isHidden())
+        self.assertTrue(dlg2.chk_overwrite.isEnabled())
+        self.assertFalse(dlg2.btn_save.isEnabled())
+        dlg2.chk_overwrite.setChecked(True)
+        self.assertTrue(dlg2.btn_save.isEnabled())
+        self.assertTrue(dlg2.overwrite)
+        self.assertIn("将覆盖", dlg2.lbl_conflict.text())
+        dlg2.close()
+
+        # 页面执行迁移（覆盖已存在的同键规则）：源项目移除该规则
+        fake = mock.MagicMock()
+        fake.exec.return_value = QDialog.DialogCode.Accepted
+        fake.target_project_id = target["id"]
+        fake.mode = "move"
+        fake.overwrite = True
+        with mock.patch("niuma.modules.forge.views.rule_studio.RuleTransferDialog") as dialog_cls:
+            dialog_cls.DialogCode = QDialog.DialogCode
+            dialog_cls.return_value = fake
+            studio._open_transfer_rule(studio._rules[0])
+        self.assertEqual(m.store.list_rules(source["id"]), [])
+        self.assertEqual([r["ruleKey"] for r in m.store.list_rules(target["id"])], ["scope-guard"])
+        self.assertTrue(any("已迁移规则" in msg for _lvl, msg in self.logs))
+        self.assertIsNotNone(studio._preview)
 
     def test_task_assembler_flow(self) -> None:
         repo, project, spec = self._prepare_project_and_spec()
